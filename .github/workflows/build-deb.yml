@@ -75,8 +75,26 @@ jobs:
           mkdir -p /tmp/agy_src
           curl -fsSL "${{ steps.upstream.outputs.asset_url }}" -o /tmp/agy.tar.gz
           tar -xzf /tmp/agy.tar.gz -C /tmp/agy_src
-          AGY_BIN=$(find /tmp/agy_src -type f -name agy | head -n 1)
-          test -n "$AGY_BIN"
+          ls -laR /tmp/agy_src
+          AGY_BIN=$(python3 - << 'PY'
+          import os, struct
+          best = None
+          for r, _, fs in os.walk("/tmp/agy_src"):
+              for fn in fs:
+                  p = os.path.join(r, fn)
+                  if os.path.islink(p):
+                      continue
+                  with open(p, "rb") as f:
+                      hdr = f.read(4)
+                  if len(hdr) == 4 and struct.unpack("<I", hdr)[0] == 0xFEEDFACF:
+                      sz = os.path.getsize(p)
+                      if best is None or sz > best[0]:
+                          best = (sz, p)
+          assert best, "No 64-bit Mach-O binary found in archive"
+          print(best[1])
+          PY
+          )
+          echo "Found Mach-O binary: $AGY_BIN"
           cp "$AGY_BIN" /tmp/agy.orig
 
       - name: Patch Mach-O for iOS (A12+ ARMv8.0-A compatible) and sign
