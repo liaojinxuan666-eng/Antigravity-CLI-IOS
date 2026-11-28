@@ -1,0 +1,127 @@
+name: Build Antigravity CLI iOS .deb
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Upstream Antigravity CLI version tag (leave empty for latest)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "0 4 * * *"
+  push:
+    branches: [main]
+    paths:
+      - "scripts/**"
+      - "packaging/**"
+      - ".github/workflows/build-deb.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve upstream Antigravity CLI release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            API_URL="https://api.github.com/repos/google-antigravity/antigravity-cli/releases/tags/${INPUT_VERSION}"
+          else
+            API_URL="https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest"
+          fi
+          JSON=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "$API_URL")
+          TAG=$(echo "$JSON" | jq -r '.tag_name')
+          VERSION="${TAG#v}"
+          ASSET_URL=$(echo "$JSON" | jq -r '.assets[] | select(.name == "agy_cli_mac_arm64.tar.gz") | .browser_download_url')
+          if [ -z "$ASSET_URL" ] || [ "$ASSET_URL" = "null" ]; then
+            echo "Could not find agy_cli_mac_arm64.tar.gz in release ${TAG}" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "asset_url=${ASSET_URL}" >> "$GITHUB_OUTPUT"
+
+          # On scheduled runs, skip if this version is already released
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            if gh release view "v${VERSION}" >/dev/null 2>&1; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Release v${VERSION} already exists; skipping."
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Install ldid (Procursus)
+        if: steps.upstream.outputs.skip != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev xz-utils libplist-dev libssl-dev make g++
+          git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
+          make -C /tmp/ldid -j"$(nproc)"
+          sudo install -m 0755 /tmp/ldid/ldid /usr/local/bin/ldid
+          ldid -V || true
+
+      - name: Download and extract macOS arm64 agy binary
+        if: steps.upstream.outputs.skip != 'true'
+        run: |
+          mkdir -p /tmp/agy_src
+          curl -fsSL "${{ steps.upstream.outputs.asset_url }}" -o /tmp/agy.tar.gz
+          tar -xzf /tmp/agy.tar.gz -C /tmp/agy_src
+          AGY_BIN=$(find /tmp/agy_src -type f -name agy | head -n 1)
+          test -n "$AGY_BIN"
+          cp "$AGY_BIN" /tmp/agy.orig
+
+      - name: Patch Mach-O for iOS (A12+ ARMv8.0-A compatible) and sign
+        if: steps.upstream.outputs.skip != 'true'
+        run: |
+          python3 scripts/patch_agy.py /tmp/agy.orig /tmp/agy.ios
+          ldid -Spackaging/ent.plist /tmp/agy.ios
+          chmod 0755 /tmp/agy.ios
+
+      - name: Build Rootless and Rootful .deb packages
+        if: steps.upstream.outputs.skip != 'true'
+        run: |
+          mkdir -p dist
+          bash scripts/build_deb.sh /tmp/agy.ios "${{ steps.upstream.outputs.version }}" rootless dist
+          bash scripts/build_deb.sh /tmp/agy.ios "${{ steps.upstream.outputs.version }}" rootful dist
+          cd dist
+          sha256sum *.deb > SHA256SUMS.txt
+          for f in *.deb; do
+            echo "=== $f ==="
+            dpkg-deb -I "$f"
+            dpkg-deb -c "$f"
+          done
+
+      - name: Upload build artifacts
+        if: steps.upstream.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-cli-ios-${{ steps.upstream.outputs.version }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: steps.upstream.outputs.skip != 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="${{ steps.upstream.outputs.version }}"
+          TAG="v${VER}"
+          NOTES="Automated iOS jailbreak build of Google Antigravity CLI ${VER} (A12+ ARMv8.0-A statically patched).
+
+          - **Rootless (Dopamine / palera1n rootless, iOS 15-18)**: \`antigravity-cli_${VER}_iphoneos-arm64_rootless.deb\`
+          - **Rootful (palera1n rootful / legacy)**: \`antigravity-cli_${VER}_iphoneos-arm_rootful.deb\`
+
+          Upstream release: https://github.com/google-antigravity/antigravity-cli/releases"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "Antigravity CLI ${VER} (iOS)" --notes "$NOTES"
+          fi
